@@ -64,12 +64,14 @@ export function createFrequentItemsTool(createRohlikAPI: () => RohlikAPI) {
             const orderId = order.id || order.orderNumber;
             if (!orderId) continue;
 
-            const orderDetail = await api.getOrderDetail(String(orderId));
+            // Opt into categories; the per-product lookups are cached across
+            // orders on the shared API instance, so each product is fetched once.
+            const orderDetail = await api.getOrderDetail(String(orderId), true);
             if (!orderDetail) continue;
 
             processedOrders++;
-            const products = orderDetail.products || orderDetail.items || [];
-            const orderDate = orderDetail.deliveredAt || orderDetail.createdAt;
+            const products = orderDetail.items || orderDetail.products || [];
+            const orderDate = orderDetail.orderTime || orderDetail.deliveredAt || orderDetail.createdAt;
 
             for (const product of products) {
               const productId = product.productId || product.id;
@@ -79,6 +81,9 @@ export function createFrequentItemsTool(createRohlikAPI: () => RohlikAPI) {
 
               totalProducts++;
               const key = `${productId}`;
+              // v3 fields: quantity is `amount`; price lives in priceComposition
+              const quantity = product.amount ?? product.quantity ?? 1;
+              const unitPrice = product.priceComposition?.unit?.amount ?? product.price ?? 0;
 
               // Extract category (use level 1 - mid-level category for grouping)
               const categories = product.categories || [];
@@ -89,12 +94,12 @@ export function createFrequentItemsTool(createRohlikAPI: () => RohlikAPI) {
               if (productMap.has(key)) {
                 const existing = productMap.get(key)!;
                 existing.frequency++;
-                existing.totalQuantity += (product.quantity || 1);
+                existing.totalQuantity += quantity;
 
                 // Update average price
-                if (product.price) {
+                if (unitPrice) {
                   const currentAvg = existing.averagePrice || 0;
-                  existing.averagePrice = (currentAvg * (existing.frequency - 1) + product.price) / existing.frequency;
+                  existing.averagePrice = (currentAvg * (existing.frequency - 1) + unitPrice) / existing.frequency;
                 }
 
                 // Update last order date if newer
@@ -107,9 +112,9 @@ export function createFrequentItemsTool(createRohlikAPI: () => RohlikAPI) {
                   productName,
                   brand: product.brand || '',
                   frequency: 1,
-                  totalQuantity: product.quantity || 1,
+                  totalQuantity: quantity,
                   lastOrderDate: orderDate,
-                  averagePrice: product.price || 0,
+                  averagePrice: unitPrice,
                   category: categoryName,
                   categoryId: categoryId
                 });

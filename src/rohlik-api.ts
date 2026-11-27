@@ -18,6 +18,13 @@ export class RohlikAPI {
   private sessionCookies: string = '';
   private lastRequestTime: number = 0;
   private readonly minRequestInterval: number = 100; // Minimum 100ms between requests
+  private readonly maxRetries: number = 4;           // Retry attempts for HTTP 429/503
+  private readonly retryBaseDelay: number = 500;     // Base backoff in ms (doubles per attempt)
+  private readonly maxRetryDelay: number = 10000;    // Cap any single wait (incl. Retry-After) at 10s
+  // product id -> category list, cached across getOrderDetail calls on this
+  // instance so a tool that reads many orders (e.g. frequent-items) fetches
+  // each product's category at most once.
+  private readonly productCategoryCache = new Map<string, any[]>();
 
   constructor(credentials: RohlikCredentials) {
     this.credentials = credentials;
@@ -59,15 +66,38 @@ export class RohlikAPI {
       ...(options.headers as Record<string, string> || {})
     };
 
-    const response = await fetch(`${BASE_URL}${url}`, {
-      ...options,
-      headers
-    });
+    // The fixed 100ms throttle above spaces out sequential calls, but Knuspr
+    // still answers 429 (Too Many Requests) under load — e.g. when a single
+    // tool fans out many product/category lookups — and occasionally 503.
+    // Retry those with exponential backoff, honouring (a capped) Retry-After.
+    //
+    // A 429 means the request was rejected before processing, so it is safe to
+    // retry for any method. A 503 is ambiguous for a non-idempotent write (a
+    // cart POST may already have gone through), so we only retry 503 for GETs.
+    const method = ((options.method as string) || 'GET').toUpperCase();
+    let response!: Awaited<ReturnType<typeof fetch>>;
+    for (let attempt = 0; ; attempt++) {
+      response = await fetch(`${BASE_URL}${url}`, {
+        ...options,
+        headers
+      });
 
-    // Store cookies for session management
-    const setCookieHeader = response.headers.get('set-cookie');
-    if (setCookieHeader) {
-      this.sessionCookies = setCookieHeader;
+      // Store cookies for session management
+      const setCookieHeader = response.headers.get('set-cookie');
+      if (setCookieHeader) {
+        this.sessionCookies = setCookieHeader;
+      }
+
+      const retriable = response.status === 429 || (response.status === 503 && method === 'GET');
+      if (retriable && attempt < this.maxRetries) {
+        const retryAfter = Number(response.headers.get('retry-after'));
+        const backoff = Number.isFinite(retryAfter) && retryAfter > 0
+          ? retryAfter * 1000
+          : this.retryBaseDelay * 2 ** attempt;
+        await new Promise(resolve => setTimeout(resolve, Math.min(backoff, this.maxRetryDelay)));
+        continue;
+      }
+      break;
     }
 
     if (!response.ok) {
@@ -543,12 +573,47 @@ export class RohlikAPI {
     }
   }
 
-  async getOrderDetail(orderId: string): Promise<any> {
+  async getOrderDetail(orderId: string, includeCategories: boolean = false): Promise<any> {
     await this.login();
 
     try {
       const response = await this.makeRequest<any>(`/api/v3/orders/${orderId}`);
-      return response.data || response;
+      const order = response.data || response;
+
+      if (!includeCategories) return order;
+
+      // The order endpoint returns a product `id` per item but no category.
+      // Categories must be fetched per product (no batch endpoint exists). We
+      // dedupe through an instance-level cache (shared across orders, so a tool
+      // reading many orders fetches each product once) and let makeRequest's
+      // throttle + 429 backoff keep us under the rate limit. Failures degrade
+      // gracefully (no category).
+      const items: any[] = order.items || order.products || [];
+
+      for (const item of items) {
+        const productId = item.id ?? item.productId;
+        if (productId == null) continue;
+        const key = String(productId);
+
+        if (!this.productCategoryCache.has(key)) {
+          try {
+            const catResp = await this.makeRequest<any>(`/api/v1/products/${key}/categories`) as any;
+            this.productCategoryCache.set(key, catResp?.categories || catResp?.data?.categories || []);
+          } catch {
+            this.productCategoryCache.set(key, []);
+          }
+        }
+
+        const categories = this.productCategoryCache.get(key) || [];
+        // level 0 = top-level department (e.g. "Süßes & Salziges").
+        const main = categories.find((c: any) => c.level === 0) || categories[0];
+        item.categories = categories;
+        item.mainCategory = main?.name || null;
+        item.mainCategoryId = main?.id ?? null;
+        item.categoryPath = categories.map((c: any) => c.name).join(' > ') || null;
+      }
+
+      return order;
     } finally {
       await this.logout();
     }
