@@ -11,6 +11,37 @@ export class RohlikAPIError extends Error {
   }
 }
 
+/**
+ * Merge Set-Cookie headers into a `Cookie` request header value.
+ *
+ * Each Set-Cookie entry is reduced to its `name=value` pair (attributes such as
+ * Path or Expires are dropped), later values override earlier ones, and cookies
+ * the server deletes (empty value, Max-Age<=0 or Expires in the past) are removed.
+ */
+export function mergeSetCookies(cookieHeader: string, setCookies: string[]): string {
+  const jar = new Map<string, string>();
+  for (const pair of cookieHeader.split(';')) {
+    const i = pair.indexOf('=');
+    if (i > 0) jar.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());
+  }
+  for (const setCookie of setCookies) {
+    const [nameValue, ...attributes] = setCookie.split(';');
+    const i = nameValue.indexOf('=');
+    if (i <= 0) continue;
+    const name = nameValue.slice(0, i).trim();
+    const value = nameValue.slice(i + 1).trim();
+    const expired = attributes.some((attribute) => {
+      const [key, val = ''] = attribute.trim().split('=');
+      if (key.toLowerCase() === 'max-age') return Number(val) <= 0;
+      if (key.toLowerCase() === 'expires') return Date.parse(val) <= Date.now();
+      return false;
+    });
+    if (!value || expired) jar.delete(name);
+    else jar.set(name, value);
+  }
+  return [...jar].map(([name, value]) => `${name}=${value}`).join('; ');
+}
+
 export class RohlikAPI {
   private credentials: RohlikCredentials;
   private userId?: number;
@@ -65,10 +96,7 @@ export class RohlikAPI {
     });
 
     // Store cookies for session management
-    const setCookieHeader = response.headers.get('set-cookie');
-    if (setCookieHeader) {
-      this.sessionCookies = setCookieHeader;
-    }
+    this.sessionCookies = mergeSetCookies(this.sessionCookies, response.headers.raw()['set-cookie'] ?? []);
 
     if (!response.ok) {
       throw new RohlikAPIError(`HTTP ${response.status}: ${response.statusText}`, response.status);
